@@ -1,0 +1,6 @@
+{
+  "name": "NOVA AI",
+  "description": "Next-generation personal AI assistant with real-time streaming intelligence, voice interaction, multimodal file analysis, and dedicated modes.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
