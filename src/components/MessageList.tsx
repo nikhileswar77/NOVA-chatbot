@@ -4,6 +4,7 @@ import {
   ArrowDown,
   AudioLines,
   Check,
+  ChevronDown,
   Copy,
   FileText,
   RotateCcw,
@@ -149,36 +150,115 @@ export function MessageList({
                       <div className="flex items-start gap-2.5">
                         <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
                         <div className="flex-1 min-w-0">
-                          <p className="text-sm font-medium leading-relaxed">
+                          <div className="flex items-center gap-2 mb-1">
+                            <span className="text-[11px] font-semibold uppercase tracking-wider text-rose-600 dark:text-rose-300">
+                              Error
+                            </span>
+                            {msg.errorCode && (
+                              <span className="text-[10.5px] font-mono text-rose-600/80 dark:text-rose-300/75">
+                                {msg.errorCode}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-sm font-medium leading-relaxed break-words">
                             {msg.content || 'Something went wrong while generating a response.'}
                           </p>
-                          <button
-                            type="button"
-                            onClick={() => onRegenerate(msg.id)}
-                            disabled={isStreaming}
-                            className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 transition-colors cursor-pointer"
-                          >
-                            <RotateCcw className="w-3.5 h-3.5" />
-                            <span>Try again</span>
-                          </button>
+                          <div className="mt-3 flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => onRegenerate(msg.id)}
+                              disabled={isStreaming}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 transition-colors cursor-pointer"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              <span>Try again</span>
+                            </button>
+                          </div>
+
+                          <details className="mt-3 group">
+                            <summary className="inline-flex items-center gap-1 text-[11.5px] font-medium text-rose-700/90 dark:text-rose-200/85 hover:text-rose-900 dark:hover:text-rose-100 cursor-pointer select-none list-none">
+                              <ChevronDown className="w-3.5 h-3.5 transition-transform group-open:rotate-180" />
+                              <span>Diagnostic details</span>
+                            </summary>
+                            <div className="mt-2 rounded-xl border border-rose-200/80 dark:border-rose-400/20 bg-white/70 dark:bg-black/25 p-3 text-[11.5px] font-mono leading-relaxed text-rose-900/90 dark:text-rose-100/85 space-y-1.5 overflow-x-auto">
+                              <div>
+                                <span className="opacity-65">Code:</span>{' '}
+                                <span>{msg.errorCode || 'UNKNOWN_ERROR'}</span>
+                              </div>
+                              {msg.attemptedProviders && msg.attemptedProviders.length > 0 && (
+                                <div>
+                                  <span className="opacity-65">Attempted:</span>{' '}
+                                  <span>{msg.attemptedProviders.join(' → ')}</span>
+                                </div>
+                              )}
+                              <div>
+                                <span className="opacity-65">Message:</span>{' '}
+                                <span className="break-words">{msg.content}</span>
+                              </div>
+                              {msg.errorDetails && msg.errorDetails.length > 0 && (
+                                <div className="pt-1 border-t border-rose-200/70 dark:border-rose-400/15 space-y-1">
+                                  <div className="opacity-65">Provider breakdown:</div>
+                                  {msg.errorDetails.map((detail, dIdx) => (
+                                    <div key={`${detail.provider}-${dIdx}`} className="break-words">
+                                      <span className="font-semibold">{detail.provider}</span>{' '}
+                                      <span className="opacity-70">[{detail.category}]</span>:{' '}
+                                      {detail.message}
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          </details>
                         </div>
                       </div>
                     </div>
                   ) : msg.streaming && !msg.content ? (
-                    <div className="flex items-center gap-2.5 py-2 text-sm text-slate-500 dark:text-slate-400">
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="flex items-center gap-2.5 py-2 text-sm text-slate-500 dark:text-slate-400"
+                    >
                       <div className="flex items-end gap-0.5 h-3.5" aria-hidden="true">
                         <span className="w-0.5 h-full rounded-full bg-blue-500 nova-wave-bar" style={{ animationDelay: '0ms' }} />
                         <span className="w-0.5 h-full rounded-full bg-indigo-500 nova-wave-bar" style={{ animationDelay: '160ms' }} />
                         <span className="w-0.5 h-full rounded-full bg-violet-500 nova-wave-bar" style={{ animationDelay: '320ms' }} />
                       </div>
-                      <span>Thinking…</span>
+                      <span>
+                        {msg.streamStatus === 'connecting'
+                          ? msg.providerName
+                            ? `Connecting to ${msg.providerName}…`
+                            : 'Connecting…'
+                          : msg.streamStatus === 'responding'
+                            ? msg.providerName
+                              ? `Responding via ${msg.providerName}…`
+                              : 'Responding…'
+                            : msg.providerName
+                              ? `Thinking via ${msg.providerName}…`
+                              : 'Thinking…'}
+                      </span>
                     </div>
                   ) : (
-                    <MarkdownRenderer content={msg.content} streaming={msg.streaming} />
+                    <>
+                      <MarkdownRenderer content={msg.content} streaming={msg.streaming} />
+                      {msg.streaming && (
+                        <div
+                          role="status"
+                          aria-live="polite"
+                          className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] font-medium text-blue-600/80 dark:text-blue-300/80"
+                        >
+                          <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse" />
+                          <span>
+                            {msg.providerName
+                              ? `Responding · ${msg.providerName}`
+                              : 'Responding…'}
+                          </span>
+                        </div>
+                      )}
+                    </>
                   )}
 
                   {!msg.streaming && !msg.error && msg.content && (
-                    <div className="mt-3 flex items-center gap-1">
+                    <div className="mt-3 flex items-center flex-wrap gap-1">
                       <button
                         type="button"
                         onClick={() => handleCopyClick(msg)}
@@ -224,6 +304,16 @@ export function MessageList({
                             <span>Regenerate</span>
                           </button>
                         </>
+                      )}
+
+                      {msg.fallbackUsed && msg.providerName && (
+                        <span
+                          title={msg.fallbackReason || `Served via ${msg.providerName}`}
+                          className="ml-auto text-[10.5px] font-mono text-amber-700/90 dark:text-amber-300/90"
+                        >
+                          Routed via {msg.providerName}
+                          {msg.providerModel ? ` · ${msg.providerModel}` : ''}
+                        </span>
                       )}
                     </div>
                   )}

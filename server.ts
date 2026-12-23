@@ -14,6 +14,18 @@ import {
   ThinkingLevel,
   type LiveServerMessage,
 } from '@google/genai';
+import {
+  createGeminiAdapter,
+  createGroqAdapter,
+  createOpenRouterAdapter,
+  transcribeAudioWithGroq,
+} from './src/server/providers/adapters.ts';
+import { AiRouter, PROVIDER_PRIORITY_ORDER } from './src/server/providers/aiRouter.ts';
+import { PROVIDER_DEFINITIONS } from './src/server/providers/healthStore.ts';
+import type {
+  ProviderId,
+  ProviderRoutingPreference,
+} from './src/server/providers/types.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const MODEL_NAME = 'gemini-helium';
@@ -176,6 +188,16 @@ function getLiveGeminiClient(): GoogleGenAI | null {
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
 }
+
+// Central multi-provider AI router (Gemini -> Groq -> OpenRouter)
+const aiRouter = new AiRouter([
+  createGeminiAdapter(getGeminiClient, MODEL_NAME),
+  createGroqAdapter(),
+  createOpenRouterAdapter(),
+]);
+
+const VALID_PROVIDER_PREFS = new Set<string>(['auto', 'gemini', 'groq', 'openrouter']);
+const VALID_PROVIDER_IDS = new Set<string>(['gemini', 'groq', 'openrouter']);
 
 function buildSystemInstruction(
   mode: NovaMode,
@@ -1063,16 +1085,23 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    const configured = Boolean(process.env.GEMINI_API_KEY?.trim());
+    const snapshots = aiRouter.getSnapshots();
+    const configured = snapshots.some((p) => p.configured);
     res.json({
       status: 'ok',
       configured,
-      liveConfigured: configured,
+      liveConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
       textModel: MODEL_NAME,
       liveModel: PRIMARY_LIVE_MODEL,
       requestedFallbackModel: UNAVAILABLE_REQUESTED_FALLBACK,
       requestedFallbackAvailable: false,
       emergencyFallbackModel: EMERGENCY_LIVE_MODEL,
+      providers: snapshots.map((p) => ({
+        id: p.id,
+        configured: p.configured,
+        status: p.status,
+        activeModel: p.activeModel,
+      })),
       supportedLanguages: Object.entries(LIVE_LANGUAGE_META).map(([code, meta]) => ({
         code,
         ...meta,
@@ -1080,21 +1109,219 @@ async function startServer() {
     });
   });
 
+  app.get('/api/providers', (_req: Request, res: Response) => {
+    const providers = aiRouter.getSnapshots();
+    const groqConfigured = Boolean(process.env.GROQ_API_KEY?.trim());
+    const anyTextProviderConfigured = providers.some((p) => p.configured);
+    res.json({
+      priorityOrder: PROVIDER_PRIORITY_ORDER,
+      providers,
+      voiceRouting: {
+        primaryRealtimeProvider: 'gemini',
+        primaryRealtimeModel: PRIMARY_LIVE_MODEL,
+        primaryRealtimeConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+        sttFallbackProvider: groqConfigured ? 'groq' : 'browser',
+        sttFallbackModel: groqConfigured
+          ? PROVIDER_DEFINITIONS.groq.sttModel ?? 'whisper-large-v3-turbo'
+          : 'browser-speech-recognition',
+        sttFallbackConfigured: groqConfigured,
+        textRouterFallbackAvailable: anyTextProviderConfigured,
+        ttsFallbackProvider: Boolean(process.env.GEMINI_API_KEY?.trim())
+          ? 'gemini-tts-or-browser'
+          : 'browser',
+      },
+    });
+  });
+
+  app.post('/api/providers/reset', (req: Request, res: Response) => {
+    const providerId = req.body?.providerId;
+    if (typeof providerId === 'string' && VALID_PROVIDER_IDS.has(providerId)) {
+      aiRouter.health.resetProviderHealth(providerId as ProviderId);
+    } else {
+      for (const id of PROVIDER_PRIORITY_ORDER) {
+        aiRouter.health.resetProviderHealth(id);
+      }
+    }
+    res.json({ ok: true, providers: aiRouter.getSnapshots() });
+  });
+
+  app.post('/api/providers/limits', (req: Request, res: Response) => {
+    const providerId = req.body?.providerId;
+    if (typeof providerId !== 'string' || !VALID_PROVIDER_IDS.has(providerId)) {
+      res.status(400).json({ error: 'Invalid providerId.' });
+      return;
+    }
+    const limits = aiRouter.health.updateLimits(providerId as ProviderId, {
+      dailyRequestLimit:
+        typeof req.body?.dailyRequestLimit === 'number'
+          ? req.body.dailyRequestLimit
+          : undefined,
+      maxOutputTokens:
+        typeof req.body?.maxOutputTokens === 'number' ? req.body.maxOutputTokens : undefined,
+      dailyTokenLimit:
+        req.body?.dailyTokenLimit === null || typeof req.body?.dailyTokenLimit === 'number'
+          ? req.body.dailyTokenLimit
+          : undefined,
+    });
+    res.json({ ok: true, providerId, limits, providers: aiRouter.getSnapshots() });
+  });
+
   app.get('/api/live/voices', (_req: Request, res: Response) => {
     res.json({ voices: LIVE_VOICES });
   });
 
-  app.post('/api/chat', async (req: Request, res: Response) => {
-    const ai = getGeminiClient();
-    if (!ai) {
-      res.status(503).json({
-        code: 'MISSING_API_KEY',
-        error:
-          'GEMINI_API_KEY is not configured yet. Add it in Settings > Secrets to start chatting with NOVA.',
+  // Explicit voice-to-text fallback endpoint used ONLY when Gemini Live native audio hits quota/outage.
+  app.post('/api/voice/fallback', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const audioBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64 : '';
+    const mimeType = typeof body.mimeType === 'string' ? body.mimeType : 'audio/webm';
+    const languageHint = typeof body.languageHint === 'string' ? body.languageHint : undefined;
+    let transcript = typeof body.transcript === 'string' ? body.transcript.trim() : '';
+    let sttProvider: 'groq' | 'client' = 'client';
+    let sttModel = 'browser-speech-recognition';
+
+    if (!transcript && audioBase64) {
+      if (!process.env.GROQ_API_KEY?.trim()) {
+        res.status(503).json({
+          code: 'GROQ_STT_NOT_CONFIGURED',
+          error:
+            'Groq Whisper fallback requires GROQ_API_KEY in AI Studio Settings > Secrets. You can still type or use browser speech recognition in fallback mode.',
+        });
+        return;
+      }
+      try {
+        const stt = await transcribeAudioWithGroq(audioBase64, mimeType, languageHint);
+        transcript = stt.text;
+        sttProvider = 'groq';
+        sttModel = stt.model;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Speech-to-text transcription failed.';
+        res.status(502).json({ code: 'STT_FAILED', error: msg });
+        return;
+      }
+    }
+
+    if (!transcript) {
+      res.status(400).json({
+        code: 'EMPTY_TRANSCRIPT',
+        error: 'No speech was detected in that recording. Please speak clearly and try again.',
       });
       return;
     }
 
+    const mode: NovaMode =
+      typeof body.mode === 'string' && VALID_MODES.has(body.mode)
+        ? (body.mode as NovaMode)
+        : 'general';
+    const responseStyle: ResponseStyle =
+      typeof body.responseStyle === 'string' && VALID_STYLES.has(body.responseStyle)
+        ? (body.responseStyle as ResponseStyle)
+        : 'concise';
+    const customInstructions =
+      typeof body.customInstructions === 'string' ? body.customInstructions : '';
+    const preferredProvider: ProviderRoutingPreference =
+      typeof body.preferredProvider === 'string' && VALID_PROVIDER_PREFS.has(body.preferredProvider)
+        ? (body.preferredProvider as ProviderRoutingPreference)
+        : 'auto';
+
+    const rawHistory = Array.isArray(body.messages) ? body.messages.slice(-MAX_MESSAGES) : [];
+    const messages: ChatMessageInput[] = [];
+    for (const raw of rawHistory) {
+      if (!raw || typeof raw !== 'object') continue;
+      const m = raw as Record<string, unknown>;
+      if (m.role !== 'user' && m.role !== 'assistant') continue;
+      const content = typeof m.content === 'string' ? m.content.slice(0, MAX_TEXT_LENGTH) : '';
+      if (!content.trim()) continue;
+      messages.push({ role: m.role, content });
+    }
+    const last = messages[messages.length - 1];
+    if (!last || last.role !== 'user' || last.content.trim() !== transcript) {
+      messages.push({ role: 'user', content: transcript });
+    }
+
+    const systemInstruction = buildSystemInstruction(
+      mode,
+      responseStyle,
+      customInstructions,
+      true
+    );
+
+    let replyText = '';
+    const routeResult = await aiRouter.routeStream(
+      {
+        messages,
+        systemInstruction,
+        thinkingLevel: 'minimal',
+        maxOutputTokens: 600,
+        hasImages: false,
+        hasDocuments: false,
+      },
+      preferredProvider,
+      {
+        onMeta: () => {},
+        onDelta: (chunk) => {
+          replyText += chunk;
+        },
+      },
+      { skipDedup: true }
+    );
+
+    if (!routeResult.ok) {
+      res.status(routeResult.failure.statusCode).json({
+        code: routeResult.failure.code,
+        error: routeResult.failure.message,
+        transcript,
+      });
+      return;
+    }
+
+    // Never silently pretend Gemini TTS is available if Gemini is quota-exhausted or auth-locked
+    let ttsAudioBase64: string | null = null;
+    let ttsMimeType: string | null = null;
+    let ttsProvider: 'gemini-tts' | 'browser' = 'browser';
+    const geminiStatus = aiRouter.health.getStatus(
+      'gemini',
+      Boolean(process.env.GEMINI_API_KEY?.trim())
+    );
+    if (geminiStatus === 'ready') {
+      const ttsClient = getLiveGeminiClient();
+      if (ttsClient && replyText.trim()) {
+        try {
+          const interaction = await ttsClient.interactions.create({
+            model: 'gemini-3.8-flash-lite-tts',
+            input: [{ type: 'text', text: replyText.trim().slice(0, 600) }],
+            response_format: { type: 'audio' },
+            generation_config: { speech_config: [{ language: 'en-US', voice: 'Kore' }] },
+            store: false,
+          });
+          if (interaction.output_audio?.data) {
+            ttsAudioBase64 = interaction.output_audio.data;
+            ttsMimeType = 'audio/wav';
+            ttsProvider = 'gemini-tts';
+          }
+        } catch {
+          ttsProvider = 'browser';
+        }
+      }
+    }
+
+    res.json({
+      voiceMode: 'fallback-stt-router-tts',
+      transcript,
+      sttProvider,
+      sttModel,
+      replyText: replyText.trim(),
+      provider: routeResult.meta.provider,
+      providerName: routeResult.meta.providerName,
+      model: routeResult.meta.model,
+      fallbackUsed: routeResult.meta.fallbackUsed,
+      ttsAudioBase64,
+      ttsMimeType,
+      ttsProvider,
+    });
+  });
+
+  app.post('/api/chat', async (req: Request, res: Response) => {
     const body = req.body as Record<string, unknown> | undefined;
     if (!body || !Array.isArray(body.messages) || body.messages.length === 0) {
       res.status(400).json({
@@ -1146,6 +1373,10 @@ async function startServer() {
     const customInstructions =
       typeof body.customInstructions === 'string' ? body.customInstructions : '';
     const voiceActive = Boolean(body.voiceActive);
+    const preferredProvider: ProviderRoutingPreference =
+      typeof body.preferredProvider === 'string' && VALID_PROVIDER_PREFS.has(body.preferredProvider)
+        ? (body.preferredProvider as ProviderRoutingPreference)
+        : 'auto';
 
     const systemInstruction = buildSystemInstruction(
       mode,
@@ -1154,24 +1385,8 @@ async function startServer() {
       voiceActive
     );
 
-    let input: unknown;
-    if (messages.length === 1) {
-      const blocks = buildContentBlocks(messages[0]);
-      input = blocks.length === 1 && blocks[0].type === 'text' ? blocks[0].text : blocks;
-    } else {
-      input = messages.map((msg) => {
-        if (msg.role === 'user') {
-          return {
-            type: 'user_input',
-            content: buildContentBlocks(msg),
-          };
-        }
-        return {
-          type: 'model_output',
-          content: [{ type: 'text', text: msg.content }],
-        };
-      });
-    }
+    const hasImages = messages.some((m) => m.attachments?.some((a) => a.kind === 'image'));
+    const hasDocuments = messages.some((m) => m.attachments?.some((a) => a.kind === 'document'));
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -1180,69 +1395,65 @@ async function startServer() {
     res.flushHeaders();
     res.write(': connected\n\n');
 
+    const controller = new AbortController();
     let clientClosed = false;
     res.on('close', () => {
       if (!res.writableEnded) {
         clientClosed = true;
+        controller.abort();
       }
     });
 
-    try {
-      const stream = await ai.interactions.create({
-        model: MODEL_NAME,
-        input: input as Parameters<typeof ai.interactions.create>[0]['input'],
-        system_instruction: systemInstruction,
-        generation_config: {
-          thinking_level: thinkingLevel,
-        },
-        store: false,
-        stream: true,
-      });
-
-      let emittedAny = false;
-      for await (const event of stream) {
-        if (clientClosed) break;
-
-        if (event.event_type === 'step.delta') {
-          const delta = event.delta as { type?: string; text?: string };
-          if (delta?.type === 'text' && delta.text) {
-            emittedAny = true;
-            sendSse(res, { type: 'delta', text: delta.text });
-          } else if (delta?.type === 'thought') {
-            sendSse(res, { type: 'status', status: 'thinking' });
+    const routeResult = await aiRouter.routeStream(
+      {
+        messages,
+        systemInstruction,
+        thinkingLevel,
+        maxOutputTokens: responseStyle === 'detailed' ? 4096 : responseStyle === 'concise' ? 1024 : 2048,
+        hasImages,
+        hasDocuments,
+        signal: controller.signal,
+      },
+      preferredProvider,
+      {
+        onMeta: (meta) => {
+          if (!clientClosed) {
+            sendSse(res, { type: 'meta', ...meta });
           }
-        }
+        },
+        onDelta: (text) => {
+          if (!clientClosed) {
+            sendSse(res, { type: 'delta', text });
+          }
+        },
+        onStatus: (status, provider, providerName) => {
+          if (!clientClosed) {
+            sendSse(res, { type: 'status', status, provider, providerName });
+          }
+        },
       }
+    );
 
-      if (!clientClosed) {
-        if (!emittedAny) {
-          sendSse(res, {
-            type: 'error',
-            code: 'EMPTY_RESPONSE',
-            error: 'NOVA returned an empty response. Please try rephrasing or retrying.',
-          });
-        } else {
-          sendSse(res, { type: 'done' });
-        }
-        res.end();
-      }
-    } catch (err) {
-      if (!clientClosed) {
-        const formatted = formatApiError(err);
+    if (!clientClosed) {
+      if (routeResult.ok) {
+        sendSse(res, { type: 'done', ...routeResult.meta });
+      } else {
         sendSse(res, {
           type: 'error',
-          code: formatted.code,
-          error: formatted.message,
+          code: routeResult.failure.code,
+          error: routeResult.failure.message,
+          attemptedProviders: routeResult.failure.attemptedProviders,
+          errors: routeResult.failure.errors,
         });
-        res.end();
       }
+      res.end();
     }
   });
 
   app.post('/api/title', async (req: Request, res: Response) => {
     const ai = getGeminiClient();
     if (!ai) {
-      res.status(503).json({ error: 'API key not configured.' });
+      res.json({ title: null, skipped: true });
       return;
     }
 
@@ -1252,6 +1463,11 @@ async function startServer() {
         : '';
     if (!message) {
       res.status(400).json({ error: 'Message is required.' });
+      return;
+    }
+
+    if (aiRouter.health.getStatus('gemini', true) !== 'ready') {
+      res.json({ title: null, skipped: true });
       return;
     }
 
@@ -1269,9 +1485,8 @@ async function startServer() {
         .slice(0, 60);
 
       res.json({ title: title || message.slice(0, 40) });
-    } catch (err) {
-      const formatted = formatApiError(err);
-      res.status(formatted.status).json({ error: formatted.message });
+    } catch {
+      res.json({ title: null, skipped: true });
     }
   });
 

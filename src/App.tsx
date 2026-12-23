@@ -50,6 +50,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef(false);
   const activeIdRef = useRef<string | null>(activeId);
   const modeRef = useRef<NovaMode>(mode);
   const conversationsRef = useRef<Conversation[]>(conversations);
@@ -263,10 +264,117 @@ export default function App() {
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
+      inFlightRef.current = true;
       setIsStreaming(true);
+
+      const STALL_TIMEOUT_MS = 45_000;
+      let timedOut = false;
+      let watchdogTimer: number | null = null;
+      const resetWatchdog = () => {
+        if (watchdogTimer !== null) {
+          window.clearTimeout(watchdogTimer);
+        }
+        watchdogTimer = window.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, STALL_TIMEOUT_MS);
+      };
+      resetWatchdog();
 
       let accumulated = '';
       let hadError = false;
+
+      const processSseEventBlock = (rawEvent: string) => {
+        const lines = rawEvent.split('\n');
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith('data:')) continue;
+          const jsonText = trimmed.slice(5).trim();
+          if (!jsonText) continue;
+          try {
+            const evt = JSON.parse(jsonText) as {
+              type: string;
+              text?: string;
+              status?: ChatMessage['streamStatus'];
+              error?: string;
+              code?: string;
+              provider?: ChatMessage['providerId'];
+              providerName?: string;
+              model?: string;
+              fallbackUsed?: boolean;
+              fallbackReason?: string;
+              attemptedProviders?: ChatMessage['attemptedProviders'];
+              errors?: ChatMessage['errorDetails'];
+            };
+            if (evt.type === 'status' && evt.status) {
+              updateConversation(convId, (c) => ({
+                ...c,
+                messages: c.messages.map((m) =>
+                  m.id === assistantMsgId
+                    ? {
+                        ...m,
+                        streamStatus: evt.status,
+                        providerId: evt.provider ?? m.providerId,
+                        providerName: evt.providerName ?? m.providerName,
+                      }
+                    : m
+                ),
+              }));
+            } else if (evt.type === 'meta') {
+              updateConversation(convId, (c) => ({
+                ...c,
+                messages: c.messages.map((m) =>
+                  m.id === assistantMsgId
+                    ? {
+                        ...m,
+                        providerId: evt.provider,
+                        providerName: evt.providerName,
+                        providerModel: evt.model,
+                        fallbackUsed: evt.fallbackUsed,
+                        fallbackReason: evt.fallbackReason,
+                        attemptedProviders: evt.attemptedProviders,
+                      }
+                    : m
+                ),
+              }));
+            } else if (evt.type === 'delta' && evt.text) {
+              accumulated += evt.text;
+              const snapshot = accumulated;
+              updateConversation(convId, (c) => ({
+                ...c,
+                updatedAt: Date.now(),
+                messages: c.messages.map((m) =>
+                  m.id === assistantMsgId
+                    ? { ...m, content: snapshot, streamStatus: 'responding' }
+                    : m
+                ),
+              }));
+            } else if (evt.type === 'error') {
+              hadError = true;
+              updateConversation(convId, (c) => ({
+                ...c,
+                updatedAt: Date.now(),
+                messages: c.messages.map((m) =>
+                  m.id === assistantMsgId
+                    ? {
+                        ...m,
+                        content: evt.error || 'An error occurred while generating a response.',
+                        error: true,
+                        errorCode: evt.code,
+                        attemptedProviders: evt.attemptedProviders,
+                        errorDetails: evt.errors,
+                        streaming: false,
+                        streamStatus: undefined,
+                      }
+                    : m
+                ),
+              }));
+            }
+          } catch {
+            // Skip malformed SSE chunk
+          }
+        }
+      };
 
       try {
         const response = await fetch('/api/chat', {
@@ -278,6 +386,7 @@ export default function App() {
             responseStyle: settings.responseStyle,
             thinkingLevel: settings.thinkingLevel,
             customInstructions: settings.customInstructions,
+            preferredProvider: settings.preferredProvider,
             messages: historyForApi
               .filter((m) => !m.error && (m.content.trim() || (m.attachments?.length ?? 0) > 0))
               .map((m) => ({
@@ -294,14 +403,25 @@ export default function App() {
           }),
         });
 
+        resetWatchdog();
+
         const contentType = response.headers.get('content-type') ?? '';
         if (!response.ok || !contentType.includes('text/event-stream')) {
           let errMsg = `Unable to reach NOVA (${response.status}).`;
           let errCode = 'HTTP_ERROR';
+          let attemptedProviders: ChatMessage['attemptedProviders'];
+          let errorDetails: ChatMessage['errorDetails'];
           try {
-            const payload = (await response.json()) as { error?: string; code?: string };
+            const payload = (await response.json()) as {
+              error?: string;
+              code?: string;
+              attemptedProviders?: ChatMessage['attemptedProviders'];
+              errors?: ChatMessage['errorDetails'];
+            };
             if (payload.error) errMsg = payload.error;
             if (payload.code) errCode = payload.code;
+            if (payload.attemptedProviders) attemptedProviders = payload.attemptedProviders;
+            if (payload.errors) errorDetails = payload.errors;
           } catch {
             // Keep default message
           }
@@ -311,7 +431,16 @@ export default function App() {
             updatedAt: Date.now(),
             messages: c.messages.map((m) =>
               m.id === assistantMsgId
-                ? { ...m, content: errMsg, error: true, errorCode: errCode, streaming: false }
+                ? {
+                    ...m,
+                    content: errMsg,
+                    error: true,
+                    errorCode: errCode,
+                    attemptedProviders,
+                    errorDetails,
+                    streaming: false,
+                    streamStatus: undefined,
+                  }
                 : m
             ),
           }));
@@ -329,58 +458,19 @@ export default function App() {
         while (true) {
           const { value, done } = await reader.read();
           if (done) break;
+          resetWatchdog();
           buffer += decoder.decode(value, { stream: true });
 
           const events = buffer.split('\n\n');
           buffer = events.pop() ?? '';
 
           for (const rawEvent of events) {
-            const lines = rawEvent.split('\n');
-            for (const line of lines) {
-              const trimmed = line.trim();
-              if (!trimmed.startsWith('data:')) continue;
-              const jsonText = trimmed.slice(5).trim();
-              if (!jsonText) continue;
-              try {
-                const evt = JSON.parse(jsonText) as {
-                  type: string;
-                  text?: string;
-                  error?: string;
-                  code?: string;
-                };
-                if (evt.type === 'delta' && evt.text) {
-                  accumulated += evt.text;
-                  const snapshot = accumulated;
-                  updateConversation(convId, (c) => ({
-                    ...c,
-                    updatedAt: Date.now(),
-                    messages: c.messages.map((m) =>
-                      m.id === assistantMsgId ? { ...m, content: snapshot } : m
-                    ),
-                  }));
-                } else if (evt.type === 'error') {
-                  hadError = true;
-                  updateConversation(convId, (c) => ({
-                    ...c,
-                    updatedAt: Date.now(),
-                    messages: c.messages.map((m) =>
-                      m.id === assistantMsgId
-                        ? {
-                            ...m,
-                            content: evt.error || 'An error occurred while generating a response.',
-                            error: true,
-                            errorCode: evt.code,
-                            streaming: false,
-                          }
-                        : m
-                    ),
-                  }));
-                }
-              } catch {
-                // Skip malformed SSE chunk
-              }
-            }
+            processSseEventBlock(rawEvent);
           }
+        }
+
+        if (buffer.trim()) {
+          processSseEventBlock(buffer);
         }
 
         if (!hadError) {
@@ -393,7 +483,9 @@ export default function App() {
                     ...m,
                     content: accumulated || 'No response text was returned.',
                     error: !accumulated,
+                    errorCode: !accumulated ? 'EMPTY_RESPONSE' : m.errorCode,
                     streaming: false,
+                    streamStatus: undefined,
                   }
                 : m
             ),
@@ -406,11 +498,23 @@ export default function App() {
             updatedAt: Date.now(),
             messages: c.messages.map((m) =>
               m.id === assistantMsgId
-                ? {
-                    ...m,
-                    content: accumulated || 'Generation stopped.',
-                    streaming: false,
-                  }
+                ? timedOut
+                  ? {
+                      ...m,
+                      content:
+                        accumulated ||
+                        'Request timed out waiting for the AI provider to respond. Please try again.',
+                      error: !accumulated,
+                      errorCode: !accumulated ? 'CLIENT_TIMEOUT' : m.errorCode,
+                      streaming: false,
+                      streamStatus: undefined,
+                    }
+                  : {
+                      ...m,
+                      content: accumulated || 'Generation stopped.',
+                      streaming: false,
+                      streamStatus: undefined,
+                    }
                 : m
             ),
           }));
@@ -424,22 +528,34 @@ export default function App() {
             updatedAt: Date.now(),
             messages: c.messages.map((m) =>
               m.id === assistantMsgId
-                ? { ...m, content: message, error: true, streaming: false }
+                ? {
+                    ...m,
+                    content: message,
+                    error: true,
+                    errorCode: 'NETWORK_ERROR',
+                    streaming: false,
+                    streamStatus: undefined,
+                  }
                 : m
             ),
           }));
         }
       } finally {
+        if (watchdogTimer !== null) {
+          window.clearTimeout(watchdogTimer);
+        }
         if (abortRef.current === controller) {
           abortRef.current = null;
+          inFlightRef.current = false;
+          setIsStreaming(false);
         }
-        setIsStreaming(false);
       }
     },
     [
       settings.responseStyle,
       settings.thinkingLevel,
       settings.customInstructions,
+      settings.preferredProvider,
       updateConversation,
     ]
   );
@@ -448,7 +564,10 @@ export default function App() {
     async (textOverride?: string, modeOverride?: NovaMode) => {
       const content = (textOverride ?? input).trim();
       const pendingAttachments = textOverride !== undefined ? [] : attachments;
-      if ((!content && pendingAttachments.length === 0) || isStreaming) return;
+      if ((!content && pendingAttachments.length === 0) || isStreaming || inFlightRef.current) {
+        return;
+      }
+      inFlightRef.current = true;
 
       if (liveVoice.status === 'speaking') {
         liveVoice.stopSpeaking();
@@ -474,6 +593,7 @@ export default function App() {
         createdAt: Date.now(),
         mode: targetMode,
         streaming: true,
+        streamStatus: 'connecting',
       };
 
       if (textOverride === undefined) {
@@ -538,9 +658,10 @@ export default function App() {
 
   const handleRegenerate = useCallback(
     (assistantMessageId: string) => {
-      if (!activeConversation || isStreaming) return;
+      if (!activeConversation || isStreaming || inFlightRef.current) return;
       const idx = activeConversation.messages.findIndex((m) => m.id === assistantMessageId);
       if (idx <= 0) return;
+      inFlightRef.current = true;
 
       const historyBefore = activeConversation.messages.slice(0, idx);
       const newAssistantId = createId('msg');
@@ -551,6 +672,7 @@ export default function App() {
         createdAt: Date.now(),
         mode: activeConversation.mode,
         streaming: true,
+        streamStatus: 'connecting',
       };
 
       updateConversation(activeConversation.id, (c) => ({
@@ -571,6 +693,7 @@ export default function App() {
 
   const handleNewChat = useCallback(() => {
     abortRef.current?.abort();
+    inFlightRef.current = false;
     liveVoice.endConversation();
     setActiveId(null);
     setInput('');
@@ -869,6 +992,12 @@ export default function App() {
         onRestartMic={() => void liveVoice.restartMicrophone()}
         onResumePlayback={() => void liveVoice.resumePlayback()}
         onEnd={liveVoice.endConversation}
+        fallbackMessages={activeConversation?.messages ?? []}
+        mode={mode}
+        responseStyle={settings.responseStyle}
+        customInstructions={settings.customInstructions}
+        preferredProvider={settings.preferredProvider}
+        onFallbackTurnCommitted={handleVoiceTurnCommitted}
       />
 
       <SettingsModal

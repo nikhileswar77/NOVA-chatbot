@@ -11,8 +11,12 @@ import {
   VolumeX,
 } from 'lucide-react';
 import type {
+  ChatMessage,
   LiveLanguageCode,
+  NovaMode,
   OrbState,
+  ProviderRoutingPreference,
+  ResponseStyle,
   VoiceDiagnostics,
   VoiceSessionState,
 } from '../types/nova';
@@ -21,6 +25,7 @@ import { SUPPORTED_VOICE_LANGUAGES, getLanguageOption } from '../config/language
 import { formatDuration } from '../utils/audioPcm';
 import { NovaOrb } from './NovaOrb';
 import { VoiceDiagnosticsPanel } from './VoiceDiagnosticsPanel';
+import { VoiceFallbackBox } from './VoiceFallbackBox';
 
 interface VoiceLivePanelProps {
   status: VoiceSessionState;
@@ -48,6 +53,12 @@ interface VoiceLivePanelProps {
   onRestartMic: () => void;
   onResumePlayback: () => void;
   onEnd: () => void;
+  fallbackMessages?: ChatMessage[];
+  mode?: NovaMode;
+  responseStyle?: ResponseStyle;
+  customInstructions?: string;
+  preferredProvider?: ProviderRoutingPreference;
+  onFallbackTurnCommitted?: (userText: string, assistantText: string, label?: string) => void;
 }
 
 function mapStatusToOrb(status: VoiceSessionState): OrbState {
@@ -138,6 +149,12 @@ export function VoiceLivePanel({
   onRestartMic,
   onResumePlayback,
   onEnd,
+  fallbackMessages = [],
+  mode = 'general',
+  responseStyle = 'concise',
+  customInstructions = '',
+  preferredProvider = 'auto',
+  onFallbackTurnCommitted,
 }: VoiceLivePanelProps) {
   const meterFillRef = useRef<HTMLDivElement | null>(null);
   const transcriptBoxRef = useRef<HTMLDivElement | null>(null);
@@ -342,6 +359,20 @@ export function VoiceLivePanel({
           </div>
         </div>
       )}
+
+      {/* Explicit fallback voice mode when Gemini Live hits quota or rate limit */}
+      {error &&
+        (error.code === 'QUOTA_EXHAUSTED' || error.code === 'RATE_LIMITED') && (
+          <VoiceFallbackBox
+            messages={fallbackMessages}
+            mode={mode}
+            responseStyle={responseStyle}
+            customInstructions={customInstructions}
+            preferredProvider={preferredProvider}
+            languageHint={autoDetectLanguage ? undefined : preferredLanguage}
+            onTurnCommitted={onFallbackTurnCommitted}
+          />
+        )}
 
       {/* Synchronized live transcription */}
       <div

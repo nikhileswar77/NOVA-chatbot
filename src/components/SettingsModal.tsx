@@ -3,6 +3,7 @@ import {
   Database,
   Download,
   Info,
+  Layers,
   Mic,
   Moon,
   Palette,
@@ -25,8 +26,9 @@ import type { AudioInputDevice } from '../hooks/useGeminiLiveVoice';
 import { SUPPORTED_VOICE_LANGUAGES } from '../config/languages';
 import { LIVE_VOICE_PRESETS } from '../config/modes';
 import { NovaLogo } from './NovaLogo';
+import { ProviderDashboard } from './ProviderDashboard';
 
-type SettingsTab = 'appearance' | 'voice' | 'intelligence' | 'data' | 'about';
+type SettingsTab = 'appearance' | 'voice' | 'intelligence' | 'providers' | 'data' | 'about';
 
 interface SettingsModalProps {
   open: boolean;
@@ -50,6 +52,7 @@ const TABS: Array<{ id: SettingsTab; label: string; icon: typeof Palette }> = [
   { id: 'appearance', label: 'Appearance', icon: Palette },
   { id: 'voice', label: 'Voice', icon: Volume2 },
   { id: 'intelligence', label: 'Intelligence', icon: SlidersHorizontal },
+  { id: 'providers', label: 'Providers', icon: Layers },
   { id: 'data', label: 'Conversations', icon: Database },
   { id: 'about', label: 'About', icon: Info },
 ];
@@ -655,6 +658,15 @@ export function SettingsModal({
                   />
                 </div>
               </>
+            )}
+
+            {activeTab === 'providers' && (
+              <ProviderDashboard
+                preferredProvider={settings.preferredProvider}
+                onChangePreferredProvider={(pref) =>
+                  onUpdateSettings({ preferredProvider: pref })
+                }
+              />
             )}
 
             {activeTab === 'data' && (

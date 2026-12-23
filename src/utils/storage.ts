@@ -105,10 +105,17 @@ export function loadSettings(): NovaSettings {
         ? parsed.preferredLanguage
         : DEFAULT_SETTINGS.preferredLanguage;
 
+    const allowedProviders = new Set(['auto', 'gemini', 'groq', 'openrouter']);
+    const validProvider =
+      typeof parsed.preferredProvider === 'string' && allowedProviders.has(parsed.preferredProvider)
+        ? parsed.preferredProvider
+        : DEFAULT_SETTINGS.preferredProvider;
+
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
       theme: parsed.theme === 'light' ? 'light' : 'dark',
+      preferredProvider: validProvider as NovaSettings['preferredProvider'],
       liveVoiceName:
         typeof parsed.liveVoiceName === 'string' && parsed.liveVoiceName.trim()
           ? parsed.liveVoiceName

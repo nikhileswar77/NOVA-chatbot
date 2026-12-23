@@ -100,6 +100,73 @@ export interface Attachment {
   textContent?: string;
 }
 
+export type ProviderId = 'gemini' | 'groq' | 'openrouter';
+export type ProviderRoutingPreference = 'auto' | ProviderId;
+export type ProviderHealthStatus =
+  | 'ready'
+  | 'cooldown'
+  | 'quota_exhausted'
+  | 'auth_error'
+  | 'limit_reached'
+  | 'not_configured'
+  | 'degraded';
+
+export interface ProviderHealthSnapshot {
+  id: ProviderId;
+  displayName: string;
+  secretEnvName: string;
+  setupHint: string;
+  configured: boolean;
+  status: ProviderHealthStatus;
+  priority: number;
+  activeModel: string;
+  capabilities: {
+    text: boolean;
+    streaming: boolean;
+    vision: boolean;
+    documents: boolean;
+    stt: boolean;
+    tts: boolean;
+    realtimeAudio: boolean;
+  };
+  lastSuccessAt: number | null;
+  lastError: string | null;
+  lastErrorCategory: string | null;
+  cooldownUntil: number | null;
+  dailyQuotaResetAt: number | null;
+  successCount: number;
+  failureCount: number;
+  fallbackServedCount: number;
+  requestsToday: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  limits: {
+    dailyRequestLimit: number;
+    maxOutputTokens: number;
+    dailyTokenLimit: number | null;
+  };
+}
+
+export interface VoiceRoutingInfo {
+  primaryRealtimeProvider: string;
+  primaryRealtimeModel: string;
+  primaryRealtimeConfigured: boolean;
+  sttFallbackProvider: 'groq' | 'browser';
+  sttFallbackModel: string;
+  sttFallbackConfigured: boolean;
+  textRouterFallbackAvailable: boolean;
+  ttsFallbackProvider: string;
+}
+
+export type StreamProcessingStatus = 'connecting' | 'thinking' | 'responding';
+
+export interface ProviderErrorDetail {
+  provider: ProviderId;
+  category: string;
+  message: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -109,9 +176,17 @@ export interface ChatMessage {
   attachments?: Attachment[];
   error?: boolean;
   errorCode?: string;
+  attemptedProviders?: ProviderId[];
+  errorDetails?: ProviderErrorDetail[];
   streaming?: boolean;
+  streamStatus?: StreamProcessingStatus;
   fromVoice?: boolean;
   languageLabel?: string;
+  providerId?: ProviderId;
+  providerName?: string;
+  providerModel?: string;
+  fallbackUsed?: boolean;
+  fallbackReason?: string;
 }
 
 export interface Conversation {
@@ -128,6 +203,7 @@ export interface NovaSettings {
   responseStyle: ResponseStyle;
   thinkingLevel: ThinkingLevel;
   customInstructions: string;
+  preferredProvider: ProviderRoutingPreference;
   liveVoiceName: string;
   autoDetectLanguage: boolean;
   preferredLanguage: LiveLanguageCode;

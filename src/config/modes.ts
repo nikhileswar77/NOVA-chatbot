@@ -176,6 +176,7 @@ export const DEFAULT_SETTINGS: NovaSettings = {
   responseStyle: 'balanced',
   thinkingLevel: 'medium',
   customInstructions: '',
+  preferredProvider: 'auto',
   liveVoiceName: 'Zephyr',
   autoDetectLanguage: true,
   preferredLanguage: 'en',
