@@ -2,6 +2,7 @@ import { getNextUtcMidnightMs } from './errorClassifier.ts';
 import type {
   ClassifiedError,
   ErrorCategory,
+  FallbackHistoryEntry,
   ProviderDefinition,
   ProviderHealthSnapshot,
   ProviderHealthStatus,
@@ -86,8 +87,14 @@ export const DEFAULT_USAGE_LIMITS: Record<ProviderId, ProviderUsageLimits> = {
   },
 };
 
+const MAX_FALLBACK_HISTORY = 20;
+
 interface InternalProviderState {
   lastSuccessAt: number | null;
+  lastModelUsed: string | null;
+  lastResponseTimeMs: number | null;
+  responseTimeCount: number;
+  responseTimeSumMs: number;
   lastError: string | null;
   lastErrorCategory: ErrorCategory | null;
   cooldownUntil: number | null;
@@ -111,6 +118,13 @@ function getUtcDayKey(now = Date.now()): string {
 
 export class ProviderHealthStore {
   private readonly state = new Map<ProviderId, InternalProviderState>();
+  private fallbackHistory: FallbackHistoryEntry[] = [];
+  private lastActiveProviderId: ProviderId | null = null;
+  private lastActiveModel: string | null = null;
+  private lastActiveModelSource: 'api_response' | 'configured' | null = null;
+  private lastRequestResponseTimeMs: number | null = null;
+  private lastRequestAt: number | null = null;
+  private lastRequestSucceeded: boolean | null = null;
 
   constructor(initialLimits?: Partial<Record<ProviderId, Partial<ProviderUsageLimits>>>) {
     for (const id of Object.keys(PROVIDER_DEFINITIONS) as ProviderId[]) {
@@ -118,6 +132,10 @@ export class ProviderHealthStore {
       const override = initialLimits?.[id];
       this.state.set(id, {
         lastSuccessAt: null,
+        lastModelUsed: null,
+        lastResponseTimeMs: null,
+        responseTimeCount: 0,
+        responseTimeSumMs: 0,
         lastError: null,
         lastErrorCategory: null,
         cooldownUntil: null,
@@ -202,7 +220,12 @@ export class ProviderHealthStore {
     id: ProviderId,
     usage?: ProviderTokenUsage,
     wasFallback = false,
-    now = Date.now()
+    now = Date.now(),
+    options?: {
+      modelUsed?: string;
+      modelSource?: 'api_response' | 'configured';
+      responseTimeMs?: number;
+    }
   ): void {
     const entry = this.state.get(id)!;
     this.rollDayIfNeeded(entry, now);
@@ -216,6 +239,23 @@ export class ProviderHealthStore {
     entry.lastError = null;
     entry.lastErrorCategory = null;
 
+    if (options?.modelUsed) {
+      entry.lastModelUsed = options.modelUsed;
+    }
+    if (typeof options?.responseTimeMs === 'number' && Number.isFinite(options.responseTimeMs)) {
+      const ms = Math.max(0, Math.round(options.responseTimeMs));
+      entry.lastResponseTimeMs = ms;
+      entry.responseTimeCount += 1;
+      entry.responseTimeSumMs += ms;
+      this.lastRequestResponseTimeMs = ms;
+    }
+
+    this.lastActiveProviderId = id;
+    this.lastActiveModel = options?.modelUsed ?? entry.lastModelUsed ?? PROVIDER_DEFINITIONS[id].defaultModel;
+    this.lastActiveModelSource = options?.modelSource ?? 'configured';
+    this.lastRequestAt = now;
+    this.lastRequestSucceeded = true;
+
     if (usage) {
       entry.promptTokens += Math.max(0, usage.promptTokens || 0);
       entry.completionTokens += Math.max(0, usage.completionTokens || 0);
@@ -223,7 +263,12 @@ export class ProviderHealthStore {
     }
   }
 
-  recordFailure(id: ProviderId, error: ClassifiedError, now = Date.now()): void {
+  recordFailure(
+    id: ProviderId,
+    error: ClassifiedError,
+    now = Date.now(),
+    responseTimeMs?: number
+  ): void {
     const entry = this.state.get(id)!;
     this.rollDayIfNeeded(entry, now);
     entry.failureCount += 1;
@@ -231,6 +276,11 @@ export class ProviderHealthStore {
     entry.consecutiveFailures += 1;
     entry.lastError = error.message;
     entry.lastErrorCategory = error.category;
+    if (typeof responseTimeMs === 'number' && Number.isFinite(responseTimeMs)) {
+      entry.lastResponseTimeMs = Math.max(0, Math.round(responseTimeMs));
+    }
+    this.lastRequestAt = now;
+    this.lastRequestSucceeded = false;
 
     if (error.category === 'auth_error') {
       entry.authErrorLocked = true;
@@ -248,6 +298,36 @@ export class ProviderHealthStore {
       const cooldown = Math.min(90_000, 10_000 * Math.pow(2, Math.min(entry.consecutiveFailures - 1, 3)));
       entry.cooldownUntil = now + cooldown;
     }
+  }
+
+  recordFallbackEvent(entry: Omit<FallbackHistoryEntry, 'id'>): void {
+    const id = `fb_${entry.timestamp}_${Math.random().toString(36).slice(2, 7)}`;
+    this.fallbackHistory.unshift({ ...entry, id });
+    if (this.fallbackHistory.length > MAX_FALLBACK_HISTORY) {
+      this.fallbackHistory.length = MAX_FALLBACK_HISTORY;
+    }
+  }
+
+  getFallbackHistory(): FallbackHistoryEntry[] {
+    return this.fallbackHistory.map((item) => ({ ...item }));
+  }
+
+  getLastActiveMeta(): {
+    activeProviderId: ProviderId | null;
+    activeModel: string | null;
+    activeModelSource: 'api_response' | 'configured' | null;
+    lastResponseTimeMs: number | null;
+    lastRequestAt: number | null;
+    lastRequestSucceeded: boolean | null;
+  } {
+    return {
+      activeProviderId: this.lastActiveProviderId,
+      activeModel: this.lastActiveModel,
+      activeModelSource: this.lastActiveModelSource,
+      lastResponseTimeMs: this.lastRequestResponseTimeMs,
+      lastRequestAt: this.lastRequestAt,
+      lastRequestSucceeded: this.lastRequestSucceeded,
+    };
   }
 
   getStatus(id: ProviderId, configured: boolean, now = Date.now()): ProviderHealthStatus {
@@ -287,6 +367,12 @@ export class ProviderHealthStore {
       status: this.getStatus(id, configured, now),
       priority: def.priority,
       activeModel,
+      lastModelUsed: entry.lastModelUsed,
+      lastResponseTimeMs: entry.lastResponseTimeMs,
+      avgResponseTimeMs:
+        entry.responseTimeCount > 0
+          ? Math.round(entry.responseTimeSumMs / entry.responseTimeCount)
+          : null,
       capabilities: { ...def.capabilities },
       lastSuccessAt: entry.lastSuccessAt,
       lastError: entry.lastError,

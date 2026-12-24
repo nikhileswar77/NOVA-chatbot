@@ -120,6 +120,9 @@ export interface ProviderHealthSnapshot {
   status: ProviderHealthStatus;
   priority: number;
   activeModel: string;
+  lastModelUsed?: string | null;
+  lastResponseTimeMs?: number | null;
+  avgResponseTimeMs?: number | null;
   capabilities: {
     text: boolean;
     streaming: boolean;
@@ -167,6 +170,42 @@ export interface ProviderErrorDetail {
   message: string;
 }
 
+export interface FallbackTrailEntry {
+  provider: ProviderId;
+  providerName: string;
+  outcome: 'succeeded' | 'failed' | 'skipped';
+  category?: string;
+  reason?: string;
+  responseTimeMs?: number;
+}
+
+export interface FallbackHistoryEntry {
+  id: string;
+  timestamp: number;
+  fromProvider: ProviderId | null;
+  fromProviderName: string;
+  toProvider: ProviderId | null;
+  toProviderName: string;
+  model: string | null;
+  category: string;
+  reason: string;
+  responseTimeMs: number | null;
+  succeeded: boolean;
+}
+
+export type RouterConnectionStatus = 'connected' | 'degraded' | 'unavailable' | 'idle';
+
+export interface RoutingDiagnosticsSummary {
+  activeProviderId: ProviderId | null;
+  activeProviderName: string | null;
+  activeModel: string | null;
+  activeModelSource: 'api_response' | 'configured' | null;
+  connectionStatus: RouterConnectionStatus;
+  lastResponseTimeMs: number | null;
+  lastRequestAt: number | null;
+  fallbackHistory: FallbackHistoryEntry[];
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -185,6 +224,11 @@ export interface ChatMessage {
   providerId?: ProviderId;
   providerName?: string;
   providerModel?: string;
+  providerConfiguredModel?: string;
+  providerModelSource?: 'api_response' | 'configured';
+  responseTimeMs?: number;
+  connectionStatus?: RouterConnectionStatus;
+  fallbackTrail?: FallbackTrailEntry[];
   fallbackUsed?: boolean;
   fallbackReason?: string;
 }

@@ -1116,6 +1116,7 @@ async function startServer() {
     res.json({
       priorityOrder: PROVIDER_PRIORITY_ORDER,
       providers,
+      diagnostics: aiRouter.getDiagnostics(),
       voiceRouting: {
         primaryRealtimeProvider: 'gemini',
         primaryRealtimeModel: PRIMARY_LIVE_MODEL,
@@ -1142,7 +1143,11 @@ async function startServer() {
         aiRouter.health.resetProviderHealth(id);
       }
     }
-    res.json({ ok: true, providers: aiRouter.getSnapshots() });
+    res.json({
+      ok: true,
+      providers: aiRouter.getSnapshots(),
+      diagnostics: aiRouter.getDiagnostics(),
+    });
   });
 
   app.post('/api/providers/limits', (req: Request, res: Response) => {
@@ -1163,7 +1168,13 @@ async function startServer() {
           ? req.body.dailyTokenLimit
           : undefined,
     });
-    res.json({ ok: true, providerId, limits, providers: aiRouter.getSnapshots() });
+    res.json({
+      ok: true,
+      providerId,
+      limits,
+      providers: aiRouter.getSnapshots(),
+      diagnostics: aiRouter.getDiagnostics(),
+    });
   });
 
   app.get('/api/live/voices', (_req: Request, res: Response) => {

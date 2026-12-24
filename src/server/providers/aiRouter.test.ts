@@ -329,3 +329,54 @@ test('13. Emits connecting -> thinking -> responding processing states with prov
   assert.equal(statuses[0].providerName, 'OpenRouter');
 });
 
+test('14. Returns verified model, responseTimeMs, connectionStatus, and fallbackHistory diagnostics', async () => {
+  const router = new AiRouter([
+    makeMockAdapter('gemini', 'gemini-helium', true, async () => {
+      throw Object.assign(new Error('Rate limit exceeded'), { status: 429 });
+    }),
+    {
+      id: 'openrouter',
+      getModel: () => 'openrouter/free',
+      isConfigured: () => true,
+      async streamChat(_req, onDelta) {
+        onDelta('Resolved model response');
+        return { modelUsed: 'nvidia/nemotron-test:free' };
+      },
+    },
+  ]);
+
+  const result = await router.routeStream(
+    makePayload('Diagnostics metadata test'),
+    'auto',
+    { onMeta: () => {}, onDelta: () => {} },
+    { maxInlineDelayMs: 0 }
+  );
+
+  assert.equal(result.ok, true);
+  if (result.ok) {
+    assert.equal(result.meta.provider, 'openrouter');
+    assert.equal(result.meta.providerName, 'OpenRouter');
+    assert.equal(result.meta.model, 'nvidia/nemotron-test:free');
+    assert.equal(result.meta.configuredModel, 'openrouter/free');
+    assert.equal(result.meta.modelSource, 'api_response');
+    assert.equal(result.meta.connectionStatus, 'connected');
+    assert.equal(result.meta.fallbackUsed, true);
+    assert.ok(result.meta.responseTimeMs >= 1);
+    assert.ok(result.meta.fallbackTrail.some((e) => e.provider === 'gemini' && e.outcome === 'failed'));
+    assert.ok(result.meta.fallbackTrail.some((e) => e.provider === 'openrouter' && e.outcome === 'succeeded'));
+  }
+
+  const diag = router.getDiagnostics();
+  assert.equal(diag.activeProviderId, 'openrouter');
+  assert.equal(diag.activeProviderName, 'OpenRouter');
+  assert.equal(diag.activeModel, 'nvidia/nemotron-test:free');
+  assert.equal(diag.activeModelSource, 'api_response');
+  assert.equal(diag.connectionStatus, 'connected');
+  assert.ok(typeof diag.lastResponseTimeMs === 'number' && diag.lastResponseTimeMs >= 1);
+  assert.equal(diag.fallbackHistory.length, 1);
+  assert.equal(diag.fallbackHistory[0].fromProvider, 'gemini');
+  assert.equal(diag.fallbackHistory[0].toProvider, 'openrouter');
+  assert.equal(diag.fallbackHistory[0].succeeded, true);
+});
+
+

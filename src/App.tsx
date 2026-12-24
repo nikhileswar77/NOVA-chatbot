@@ -301,6 +301,11 @@ export default function App() {
               provider?: ChatMessage['providerId'];
               providerName?: string;
               model?: string;
+              configuredModel?: string;
+              modelSource?: ChatMessage['providerModelSource'];
+              responseTimeMs?: number;
+              connectionStatus?: ChatMessage['connectionStatus'];
+              fallbackTrail?: ChatMessage['fallbackTrail'];
               fallbackUsed?: boolean;
               fallbackReason?: string;
               attemptedProviders?: ChatMessage['attemptedProviders'];
@@ -320,19 +325,27 @@ export default function App() {
                     : m
                 ),
               }));
-            } else if (evt.type === 'meta') {
+            } else if (evt.type === 'meta' || evt.type === 'done') {
               updateConversation(convId, (c) => ({
                 ...c,
                 messages: c.messages.map((m) =>
                   m.id === assistantMsgId
                     ? {
                         ...m,
-                        providerId: evt.provider,
-                        providerName: evt.providerName,
-                        providerModel: evt.model,
-                        fallbackUsed: evt.fallbackUsed,
-                        fallbackReason: evt.fallbackReason,
-                        attemptedProviders: evt.attemptedProviders,
+                        providerId: evt.provider ?? m.providerId,
+                        providerName: evt.providerName ?? m.providerName,
+                        providerModel: evt.model ?? m.providerModel,
+                        providerConfiguredModel: evt.configuredModel ?? m.providerConfiguredModel,
+                        providerModelSource: evt.modelSource ?? m.providerModelSource,
+                        responseTimeMs:
+                          typeof evt.responseTimeMs === 'number'
+                            ? evt.responseTimeMs
+                            : m.responseTimeMs,
+                        connectionStatus: evt.connectionStatus ?? m.connectionStatus,
+                        fallbackTrail: evt.fallbackTrail ?? m.fallbackTrail,
+                        fallbackUsed: evt.fallbackUsed ?? m.fallbackUsed,
+                        fallbackReason: evt.fallbackReason ?? m.fallbackReason,
+                        attemptedProviders: evt.attemptedProviders ?? m.attemptedProviders,
                       }
                     : m
                 ),

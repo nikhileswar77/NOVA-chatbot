@@ -306,13 +306,48 @@ export function MessageList({
                         </>
                       )}
 
-                      {msg.fallbackUsed && msg.providerName && (
+                      {msg.providerName && msg.providerModel ? (
                         <span
-                          title={msg.fallbackReason || `Served via ${msg.providerName}`}
-                          className="ml-auto text-[10.5px] font-mono text-amber-700/90 dark:text-amber-300/90"
+                          data-testid="message-provider-meta"
+                          title={[
+                            `Provider: ${msg.providerName}`,
+                            `Model: ${msg.providerModel}`,
+                            msg.providerModelSource === 'api_response'
+                              ? 'Source: API response metadata'
+                              : msg.providerModelSource === 'configured'
+                                ? 'Source: Router configuration'
+                                : null,
+                            typeof msg.responseTimeMs === 'number'
+                              ? `Response time: ${msg.responseTimeMs}ms`
+                              : null,
+                            msg.fallbackUsed && msg.fallbackReason
+                              ? `Fallback reason: ${msg.fallbackReason}`
+                              : null,
+                          ]
+                            .filter(Boolean)
+                            .join('\n')}
+                          className={`ml-auto text-[10.5px] font-mono truncate max-w-full ${
+                            msg.fallbackUsed
+                              ? 'text-amber-700/90 dark:text-amber-300/90'
+                              : 'text-slate-400 dark:text-slate-500'
+                          }`}
                         >
-                          Routed via {msg.providerName}
-                          {msg.providerModel ? ` · ${msg.providerModel}` : ''}
+                          {msg.fallbackUsed ? 'Fallback · ' : ''}
+                          {msg.providerName} · {msg.providerModel}
+                          {typeof msg.responseTimeMs === 'number'
+                            ? ` · ${
+                                msg.responseTimeMs >= 1000
+                                  ? `${(msg.responseTimeMs / 1000).toFixed(1)}s`
+                                  : `${msg.responseTimeMs}ms`
+                              }`
+                            : ''}
+                        </span>
+                      ) : (
+                        <span
+                          data-testid="message-provider-meta"
+                          className="ml-auto text-[10.5px] font-mono text-slate-400 dark:text-slate-500"
+                        >
+                          Provider information unavailable
                         </span>
                       )}
                     </div>

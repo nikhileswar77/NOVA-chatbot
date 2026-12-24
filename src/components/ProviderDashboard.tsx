@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   CheckCircle2,
   KeyRound,
@@ -12,6 +13,8 @@ import type {
   ProviderHealthSnapshot,
   ProviderId,
   ProviderRoutingPreference,
+  RouterConnectionStatus,
+  RoutingDiagnosticsSummary,
   VoiceRoutingInfo,
 } from '../types/nova';
 
@@ -88,11 +91,46 @@ function formatCooldown(cooldownUntil: number | null, quotaResetAt: number | nul
   return `${hrs}h ${mins % 60}m remaining`;
 }
 
+function formatResponseTime(ms: number | null | undefined): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return '—';
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)}s (${Math.round(ms)}ms)`;
+  return `${Math.round(ms)}ms`;
+}
+
+function connectionStatusMeta(status: RouterConnectionStatus): {
+  label: string;
+  tone: string;
+} {
+  switch (status) {
+    case 'connected':
+      return {
+        label: 'Connected',
+        tone: 'text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border-emerald-500/25',
+      };
+    case 'degraded':
+      return {
+        label: 'Degraded',
+        tone: 'text-amber-700 dark:text-amber-300 bg-amber-500/10 border-amber-500/25',
+      };
+    case 'unavailable':
+      return {
+        label: 'Unavailable',
+        tone: 'text-rose-700 dark:text-rose-300 bg-rose-500/10 border-rose-500/25',
+      };
+    default:
+      return {
+        label: 'Idle',
+        tone: 'text-slate-600 dark:text-slate-400 bg-slate-500/10 border-slate-500/20',
+      };
+  }
+}
+
 export function ProviderDashboard({
   preferredProvider,
   onChangePreferredProvider,
 }: ProviderDashboardProps) {
   const [providers, setProviders] = useState<ProviderHealthSnapshot[]>([]);
+  const [diagnostics, setDiagnostics] = useState<RoutingDiagnosticsSummary | null>(null);
   const [voiceRouting, setVoiceRouting] = useState<VoiceRoutingInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
@@ -105,9 +143,11 @@ export function ProviderDashboard({
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as {
         providers: ProviderHealthSnapshot[];
+        diagnostics?: RoutingDiagnosticsSummary;
         voiceRouting: VoiceRoutingInfo;
       };
       setProviders(data.providers ?? []);
+      setDiagnostics(data.diagnostics ?? null);
       setVoiceRouting(data.voiceRouting ?? null);
     } catch {
       setFetchError('Unable to load live provider health status.');
@@ -133,8 +173,12 @@ export function ProviderDashboard({
         body: JSON.stringify({ providerId }),
       });
       if (res.ok) {
-        const data = (await res.json()) as { providers: ProviderHealthSnapshot[] };
+        const data = (await res.json()) as {
+          providers: ProviderHealthSnapshot[];
+          diagnostics?: RoutingDiagnosticsSummary;
+        };
         setProviders(data.providers ?? []);
+        if (data.diagnostics) setDiagnostics(data.diagnostics);
       }
     } finally {
       setBusyId(null);
@@ -154,8 +198,12 @@ export function ProviderDashboard({
         body: JSON.stringify({ providerId, dailyRequestLimit, maxOutputTokens }),
       });
       if (res.ok) {
-        const data = (await res.json()) as { providers: ProviderHealthSnapshot[] };
+        const data = (await res.json()) as {
+          providers: ProviderHealthSnapshot[];
+          diagnostics?: RoutingDiagnosticsSummary;
+        };
         setProviders(data.providers ?? []);
+        if (data.diagnostics) setDiagnostics(data.diagnostics);
       }
     } finally {
       setBusyId(null);
@@ -213,6 +261,114 @@ export function ProviderDashboard({
           <span>{fetchError}</span>
         </div>
       )}
+
+      {/* Live Routing Diagnostics Summary */}
+      <div
+        data-testid="routing-diagnostics-panel"
+        className="rounded-2xl border border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.03] p-4 space-y-3"
+      >
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <Activity className="w-4 h-4 text-blue-500 shrink-0" />
+            <h4 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Diagnostics
+            </h4>
+          </div>
+          {diagnostics && (() => {
+            const conn = connectionStatusMeta(diagnostics.connectionStatus);
+            return (
+              <span
+                data-testid="diagnostics-connection-status"
+                className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10.5px] font-medium border ${conn.tone}`}
+              >
+                {conn.label}
+              </span>
+            );
+          })()}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 text-[11px] text-slate-600 dark:text-slate-400">
+          <div className="min-w-0">
+            Active provider:{' '}
+            <strong
+              data-testid="diagnostics-active-provider"
+              className="text-slate-900 dark:text-slate-100 font-medium break-words"
+            >
+              {diagnostics?.activeProviderName
+                ? `${diagnostics.activeProviderName}${
+                    diagnostics.activeModel ? ` · ${diagnostics.activeModel}` : ''
+                  }`
+                : 'Provider information unavailable'}
+            </strong>
+          </div>
+
+          <div className="tabular-nums">
+            Response time:{' '}
+            <strong
+              data-testid="diagnostics-response-time"
+              className="font-mono text-slate-900 dark:text-slate-100 font-medium"
+            >
+              {formatResponseTime(diagnostics?.lastResponseTimeMs)}
+            </strong>
+          </div>
+
+          <div>
+            Connection status:{' '}
+            <strong className="text-slate-800 dark:text-slate-200 font-medium">
+              {diagnostics ? connectionStatusMeta(diagnostics.connectionStatus).label : 'Idle'}
+            </strong>
+          </div>
+
+          <div>
+            Last request:{' '}
+            <span className="font-mono text-slate-800 dark:text-slate-200">
+              {formatTime(diagnostics?.lastRequestAt ?? null)}
+            </span>
+          </div>
+        </div>
+
+        <div className="pt-2 border-t border-slate-200/70 dark:border-white/[0.06] space-y-1.5">
+          <div className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+            Fallback history
+          </div>
+          {diagnostics && diagnostics.fallbackHistory.length > 0 ? (
+            <div
+              data-testid="diagnostics-fallback-history"
+              className="space-y-1.5 max-h-40 overflow-y-auto nova-scroll pr-1"
+            >
+              {diagnostics.fallbackHistory.slice(0, 8).map((entry) => (
+                <div
+                  key={entry.id}
+                  className="rounded-lg px-2.5 py-1.5 text-[10.5px] leading-snug bg-white/70 dark:bg-black/25 border border-slate-200/70 dark:border-white/[0.06] text-slate-600 dark:text-slate-300 space-y-0.5"
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="font-mono text-slate-800 dark:text-slate-100">
+                      {entry.fromProviderName} → {entry.toProviderName}
+                      {entry.model ? ` (${entry.model})` : ''}
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                      {formatTime(entry.timestamp)}
+                      {typeof entry.responseTimeMs === 'number'
+                        ? ` · ${formatResponseTime(entry.responseTimeMs)}`
+                        : ''}
+                    </span>
+                  </div>
+                  <div className="text-slate-500 dark:text-slate-400 break-words">
+                    [{entry.category}] {entry.reason}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p
+              data-testid="diagnostics-fallback-history"
+              className="text-[11px] text-slate-500 dark:text-slate-400"
+            >
+              No fallback events recorded yet.
+            </p>
+          )}
+        </div>
+      </div>
 
       {/* Provider Cards */}
       <div className="space-y-3">
@@ -311,6 +467,26 @@ export function ProviderDashboard({
                   Tokens tracked:{' '}
                   <span className="text-slate-800 dark:text-slate-200">
                     {p.totalTokens > 0 ? p.totalTokens.toLocaleString() : '—'}
+                  </span>
+                </div>
+
+                <div className="tabular-nums">
+                  Last / avg latency:{' '}
+                  <span className="font-mono text-slate-800 dark:text-slate-200">
+                    {p.lastResponseTimeMs !== null
+                      ? `${formatResponseTime(p.lastResponseTimeMs)}${
+                          p.avgResponseTimeMs !== null && p.successCount > 1
+                            ? ` / avg ${formatResponseTime(p.avgResponseTimeMs)}`
+                            : ''
+                        }`
+                      : '—'}
+                  </span>
+                </div>
+
+                <div className="truncate">
+                  Last model used:{' '}
+                  <span className="font-mono text-slate-800 dark:text-slate-200">
+                    {p.lastModelUsed || '—'}
                   </span>
                 </div>
               </div>
